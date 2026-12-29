@@ -271,7 +271,7 @@ with tab_single:
 
         variant_input = st.text_input(
             "🔀 Variant notation",
-            placeholder="c.5123C>A  or  185 A>G  or  g.41246481C>T",
+            placeholder="c.114G>A  or  92 T>C  or  g.69G>A",
             help="Supports HGVS cDNA (c.NNN X>Y), genomic (g.NNN X>Y), or positional (pos ref>alt).",
         )
 
@@ -313,7 +313,7 @@ with tab_single:
             if parsed is None:
                 st.error(
                     f"Could not parse variant: **{variant_input}**\n\n"
-                    "Use format: `c.5123C>A`, `g.41246481C>T`, or `185 C>A`."
+                    "Use format: `c.114G>A`, `g.69G>A`, or `92 T>C`."
                 )
                 st.stop()
 
