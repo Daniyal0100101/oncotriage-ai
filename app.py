@@ -30,6 +30,9 @@ from utils import (
 )
 from clinvar_data import get_demo_sequence, summarize_known_variant_status
 
+# Largest batch CSV accepted. Each row triggers two Evo 2 API calls.
+MAX_BATCH_ROWS = 200
+
 # ── Page configuration ────────────────────────────────────────────────────────
 
 load_dotenv()
@@ -480,7 +483,8 @@ with tab_batch:
     st.markdown("### Batch Variant Scoring")
     st.markdown(
         "Upload a CSV with columns: `sequence`, `variant`, `gene` (optional). "
-        "OncoTriage AI will score each row using Evo 2."
+        f"OncoTriage AI will score each row using Evo 2. Maximum {MAX_BATCH_ROWS} rows "
+        "per upload (two Evo 2 calls per row)."
     )
 
     # Template download
@@ -508,6 +512,14 @@ with tab_batch:
         required_cols = {"sequence", "variant"}
         if not required_cols.issubset(batch_df.columns):
             st.error(f"CSV must contain columns: {required_cols}. Found: {set(batch_df.columns)}")
+        elif len(batch_df) > MAX_BATCH_ROWS:
+            # Each row costs two Evo 2 calls with a 120 s timeout apiece; the
+            # 50 MB upload limit alone allows hundreds of thousands of rows.
+            st.error(
+                f"CSV has {len(batch_df)} rows; the limit is {MAX_BATCH_ROWS}. "
+                "Each row makes two Evo 2 API calls — split the file and run it "
+                "in parts."
+            )
         else:
             if st.button("🚀 Run Batch Scoring", use_container_width=True):
                 client = Evo2Client(st.session_state.api_key, model_size)
