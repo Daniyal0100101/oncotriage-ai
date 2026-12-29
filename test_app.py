@@ -340,6 +340,25 @@ class TestBRCAScorer:
             f"Got {risk_high:.3f} vs {risk_low:.3f}"
         )
 
+    def test_records_which_head_produced_the_score(self):
+        scorer = BRCAScorer()
+        scorer.model = None
+        scorer.predict_risk(-1.0, -2.0, -3.0, "ACGT", "ACGA")
+        assert scorer.last_scoring_head == "heuristic"
+
+    def test_broken_rf_head_is_reported_not_swallowed(self):
+        class BrokenModel:
+            def predict_proba(self, X):
+                raise ValueError("X has 13 features, but model expects 20")
+
+        scorer = BRCAScorer()
+        scorer.model = BrokenModel()
+        risk = scorer.predict_risk(-1.0, -2.0, -3.0, "ACGT", "ACGA")
+        assert risk == pytest.approx(_heuristic_risk(-1.0, ""))
+        # The UI must be able to tell that the RF head did not run.
+        assert scorer.last_scoring_head == "heuristic"
+        assert scorer.load_error and "13 features" in scorer.load_error
+
     def test_feature_vector_shape(self):
         scorer = BRCAScorer()
         feats = scorer.get_features(-1.0, -2.0, -3.0, "ATCG", "TTCG")

@@ -369,14 +369,21 @@ class BRCAScorer:
 
     def __init__(self):
         self.model: Optional[object] = None
+        # Which path produced the most recent score: "random_forest" or
+        # "heuristic". The RF artifact is gitignored, so a fresh clone scores
+        # every variant with the heuristic and results must say so.
+        self.last_scoring_head: str = "none"
+        self.load_error: Optional[str] = None
         self._try_load()
 
     def _try_load(self):
         if os.path.exists(ML_MODEL_PATH):
             try:
                 self.model = joblib.load(ML_MODEL_PATH)
-            except Exception:
+            except Exception as exc:
                 self.model = None
+                self.load_error = f"{type(exc).__name__}: {exc}"
+                _log.warning("Could not load %s — %s", ML_MODEL_PATH, self.load_error)
 
     def get_features(self, delta_ll: float, ll_ref: float, ll_alt: float,
                      ref_seq: str, alt_seq: str, annotation: str = "") -> np.ndarray:
@@ -417,13 +424,18 @@ class BRCAScorer:
             feats = self.get_features(delta_ll, ll_ref, ll_alt, ref_seq, alt_seq, annotation)
             try:
                 prob = self.model.predict_proba(feats)[0, 1]
+                self.last_scoring_head = "random_forest"
                 return float(prob)
-            except Exception:
-                pass
+            except Exception as exc:
+                # Do not swallow this: a feature-shape or class mismatch makes
+                # every score come from the heuristic instead of the RF head.
+                self.load_error = f"{type(exc).__name__}: {exc}"
+                _log.warning("RF head failed, using heuristic — %s", self.load_error)
 
         # ── Heuristic fallback ───────────────────────────────────────────────
         # Δ LL is negative and large → more damaging.
         # Empirically, most pathogenic BRCA variants have Δ < -0.5.
+        self.last_scoring_head = "heuristic"
         return _heuristic_risk(delta_ll, annotation)
 
     def train_on_clinvar(self, training_data: List[Dict], persist: bool = True) -> Dict:
