@@ -424,8 +424,21 @@ class TestParseClinVarRecords:
          "reviewstatus": "criteria provided"},
     ]
 
-    def test_label_follows_the_record_not_the_query(self):
-        df = parse_clinvar_records(self.RECORDS)
+    def test_label_follows_the_record_not_the_query(self, monkeypatch):
+        # parse_clinvar_records() always derived the label correctly; the bug
+        # was the caller stamping the query label over it, so drive the caller.
+        import clinvar_data as _cd
+
+        parsed = parse_clinvar_records(self.RECORDS)
+        assert dict(zip(parsed["uid"], parsed["label"])) == {"1": 0, "2": 1}
+
+        monkeypatch.setattr(_cd, "search_clinvar_brca",
+                            lambda *a, **k: ["1", "2", "3"])
+        monkeypatch.setattr(_cd, "fetch_clinvar_summaries",
+                            lambda *a, **k: self.RECORDS)
+        monkeypatch.setattr(_cd, "_NCBI_DELAY", 0)
+
+        df = _cd.download_brca_clinvar_dataset(max_per_class=3)
         # VUS dropped; the rest keep their own significance.
         assert sorted(df["uid"].tolist()) == ["1", "2"]
         by_uid = dict(zip(df["uid"], df["label"]))
