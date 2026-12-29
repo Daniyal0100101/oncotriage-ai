@@ -384,6 +384,7 @@ with tab_single:
                     "elapsed_ms": score_result["elapsed_ms_total"],
                     "inference_mode": "DEMO" if is_demo else "LIVE",
                     "scoring_path": "demo" if is_demo else "generate-proxy",
+                    "scoring_head": scorer.last_scoring_head,
                     "model": model_size,
                     "fallback_occurred": fallback_occurred,
                 }
@@ -422,6 +423,7 @@ with tab_single:
             st.caption(
                 f"Inference mode: **{r.get('inference_mode', 'LIVE')}** · "
                 f"Scoring path: {r.get('scoring_path', 'generate-proxy')} · "
+                f"Ranking head: {r.get('scoring_head', 'unknown')} · "
                 f"Model: {r.get('model', 'evo2-40b')}"
             )
 
@@ -460,6 +462,7 @@ with tab_single:
             _mode = r.get("inference_mode", "LIVE")
             _path = r.get("scoring_path", "generate-proxy")
             _mdl  = r.get("model", "evo2-40b")
+            _head = r.get("scoring_head", "unknown")
             _live = "No" if _mode == "DEMO" else "Yes"
             _fall = "Yes" if r.get("fallback_occurred", False) else "No"
             st.markdown(
@@ -467,6 +470,7 @@ with tab_single:
                 f"|---|---|\n"
                 f"| Model | `{_mdl}` |\n"
                 f"| Inference path | `{_path}` |\n"
+                f"| Ranking head | `{_head}` |\n"
                 f"| Mode | `{_mode}` |\n"
                 f"| Live inference succeeded | `{_live}` |\n"
                 f"| Demo fallback occurred | `{_fall}` |\n"
@@ -529,7 +533,13 @@ with tab_batch:
                         ref_ctx, alt_ctx = apply_variant_to_sequence(
                             str(row["sequence"]), parsed, context_window
                         )
-                        sr = client.score_variant(ref_ctx, alt_ctx)
+                        row_fallback = False
+                        try:
+                            sr = client.score_variant(ref_ctx, alt_ctx)
+                        except InferenceUnavailableError:
+                            sr = _demo_score_result()
+                            row_fallback = True
+                        row_demo = bool(sr.get("demo_mode", False))
                         ann = annotate_variant(parsed)
                         risk = scorer.predict_risk(
                             sr["delta_ll"], sr["ll_ref"], sr["ll_alt"],
@@ -543,6 +553,11 @@ with tab_batch:
                             "classification": risk_label(risk),
                             "annotation": ann,
                             "elapsed_ms": sr["elapsed_ms_total"],
+                            "inference_mode": "DEMO" if row_demo else "LIVE",
+                            "scoring_path": "demo" if row_demo else "generate-proxy",
+                            "scoring_head": scorer.last_scoring_head,
+                            "model": model_size,
+                            "fallback_occurred": row_fallback,
                             "error": "",
                         })
                     except Exception as e:
@@ -551,7 +566,12 @@ with tab_batch:
                             "gene": row.get("gene", ""),
                             "delta_ll": None, "risk_score": None,
                             "classification": "ERROR",
-                            "annotation": str(e), "elapsed_ms": None,
+                            "annotation": "", "elapsed_ms": None,
+                            "inference_mode": "ERROR",
+                            "scoring_path": "none",
+                            "scoring_head": "none",
+                            "model": model_size,
+                            "fallback_occurred": False,
                             "error": str(e),
                         })
 
@@ -560,6 +580,12 @@ with tab_batch:
 
                 status_txt.success(f"✅ Scored {n} variants!")
                 results_df = pd.DataFrame(batch_results)
+                if (results_df["inference_mode"] == "DEMO").any():
+                    st.warning(
+                        "🔬 Some or all rows are **demo-mode estimates** — values "
+                        "generated from a calibrated random distribution, **not** live "
+                        "Evo 2 predictions. See the `inference_mode` column."
+                    )
                 st.dataframe(results_df, use_container_width=True)
                 st.download_button(
                     "⬇ Download Batch Results CSV",
