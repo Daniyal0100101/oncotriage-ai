@@ -253,6 +253,17 @@ class TestLogLikelihood:
         ll = _extract_ll_from_generate({"sampled_probs": [0.5, 0.25]})
         assert ll == pytest.approx((math.log(0.5) + math.log(0.25)) / 2)
 
+    def test_model_choice_does_not_leak_between_clients(self):
+        import model as _m
+        from model import Evo2Client
+
+        before = _m.GENERATE_ENDPOINT
+        small = Evo2Client("nvapi-test-not-a-real-key", "evo2-7b")
+        default = Evo2Client("nvapi-test-not-a-real-key")
+        assert "evo2-7b" in small.generate_endpoint
+        assert "evo2-40b" in default.generate_endpoint
+        assert _m.GENERATE_ENDPOINT == before, "module globals must not be mutated"
+
     def test_score_via_generate_does_not_fabricate_a_live_delta(self):
         from model import Evo2Client
 

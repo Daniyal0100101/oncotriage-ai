@@ -66,8 +66,13 @@ class InferenceUnavailableError(RuntimeError):
 class Evo2Client:
     """Thin HTTP client for NVIDIA NIM Evo 2 endpoints."""
 
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str, model_name: str = EVO2_MODEL):
         self.api_key = api_key
+        # Endpoints are per-client: mutating the module globals to switch model
+        # leaks the choice into every other Streamlit session in the process.
+        self.model_name = model_name or EVO2_MODEL
+        self.forward_endpoint = f"{NIM_BASE_URL}/biology/arc/{self.model_name}/forward"
+        self.generate_endpoint = f"{NIM_BASE_URL}/biology/arc/{self.model_name}/generate"
         self.session = requests.Session()
         self.session.headers.update({
             "Authorization": f"Bearer {api_key}",
@@ -147,7 +152,7 @@ class Evo2Client:
             "sequence": sequence.upper(),
             "output_layers": output_layers,
         }
-        result = self._post(FORWARD_ENDPOINT, payload)
+        result = self._post(self.forward_endpoint, payload)
 
         data_b64 = result.get("data")
         elapsed_ms = result.get("elapsed_ms", 0)
@@ -181,7 +186,7 @@ class Evo2Client:
             "enable_logits": enable_logits,
             "enable_sampled_probs": True,
         }
-        return self._post(GENERATE_ENDPOINT, payload)
+        return self._post(self.generate_endpoint, payload)
 
     def score_variant(self, ref_seq: str, alt_seq: str) -> Dict:
         """
@@ -242,8 +247,8 @@ class Evo2Client:
                 "enable_sampled_probs": True,
             }
 
-        ref_result = self._post(GENERATE_ENDPOINT, _make_payload(ref_seq))
-        alt_result = self._post(GENERATE_ENDPOINT, _make_payload(alt_seq))
+        ref_result = self._post(self.generate_endpoint, _make_payload(ref_seq))
+        alt_result = self._post(self.generate_endpoint, _make_payload(alt_seq))
         elapsed_total = int((time.time() - t0) * 1000)
 
         ll_ref = _extract_ll_from_generate(ref_result)

@@ -325,14 +325,7 @@ with tab_single:
                     ref_ctx, alt_ctx = apply_variant_to_sequence(
                         sequence, parsed, context_window
                     )
-                    client = Evo2Client(st.session_state.api_key)
-                    # Patch model if user chose 7b
-                    if model_size == "evo2-7b":
-                        import model as _m
-                        _m.EVO2_MODEL = "evo2-7b"
-                        _m.FORWARD_ENDPOINT = f"{_m.NIM_BASE_URL}/biology/arc/evo2-7b/forward"
-                        _m.GENERATE_ENDPOINT = f"{_m.NIM_BASE_URL}/biology/arc/evo2-7b/generate"
-                        client = Evo2Client(st.session_state.api_key)
+                    client = Evo2Client(st.session_state.api_key, model_size)
 
                 is_demo = not bool(st.session_state.api_key)
                 fallback_occurred = False
@@ -517,7 +510,7 @@ with tab_batch:
             st.error(f"CSV must contain columns: {required_cols}. Found: {set(batch_df.columns)}")
         else:
             if st.button("🚀 Run Batch Scoring", use_container_width=True):
-                client = Evo2Client(st.session_state.api_key)
+                client = Evo2Client(st.session_state.api_key, model_size)
                 scorer = st.session_state.scorer or BRCAScorer()
                 progress = st.progress(0)
                 status_txt = st.empty()
@@ -655,7 +648,7 @@ with tab_generate:
                 st.stop()
             try:
                 with st.spinner("Generating DNA sequence with Evo 2…"):
-                    client = Evo2Client(st.session_state.api_key)
+                    client = Evo2Client(st.session_state.api_key, model_size)
                     gen_result = client.generate(
                         gen_sequence, gen_tokens, gen_temp, gen_topk,
                         enable_logits=False,
