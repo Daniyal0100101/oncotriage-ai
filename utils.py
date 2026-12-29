@@ -30,6 +30,13 @@ CLINVAR_SIGNIFICANCE_COLORS = {
     "Benign": "#2ecc71",
 }
 
+# ── Errors ────────────────────────────────────────────────────────────────────
+
+
+class VariantCoordinateError(ValueError):
+    """Raised when a variant cannot be placed on the supplied reference sequence."""
+
+
 # ── HGVS variant parsing ──────────────────────────────────────────────────────
 
 HGVS_CDNA_PATTERN = re.compile(
@@ -107,6 +114,10 @@ def apply_variant_to_sequence(sequence: str, variant: Dict, context_window: int 
     Given a long sequence and a parsed variant, return (ref_context, alt_context)
     centred on the variant position, clipped to context_window.
     For cDNA variants the position is 1-based from the start of the provided sequence.
+
+    Raises VariantCoordinateError if the position cannot be resolved against the
+    supplied sequence, or if the reference allele does not match that position.
+    Silently clamping would score a different base than the one requested.
     """
     seq = sequence.strip().upper()
     pos_raw = variant.get("position", "1")
@@ -115,12 +126,28 @@ def apply_variant_to_sequence(sequence: str, variant: Dict, context_window: int 
     try:
         pos = int(str(pos_raw).lstrip("c.").lstrip("g.").split("+")[0].split("-")[0]) - 1
     except (ValueError, AttributeError):
-        pos = 0
+        raise VariantCoordinateError(
+            f"Could not read a 1-based position from '{pos_raw}'. "
+            "Negative (5'UTR) and other offset coordinates need a transcript "
+            "reference, which this app does not have."
+        )
 
-    pos = max(0, min(pos, len(seq) - 1))
+    if pos < 0 or pos >= len(seq):
+        raise VariantCoordinateError(
+            f"Variant position {pos + 1} is outside the supplied sequence "
+            f"(1–{len(seq)} bp). Paste a sequence that actually contains the "
+            "variant position, or use a position relative to this sequence."
+        )
 
     ref = variant.get("ref", "")
     alt = variant.get("alt", "")
+
+    if ref and seq[pos:pos + len(ref)] != ref:
+        raise VariantCoordinateError(
+            f"Reference allele '{ref}' does not match the sequence at position "
+            f"{pos + 1} (found '{seq[pos:pos + len(ref)]}'). Check the genome "
+            "build, strand and coordinate system of your input."
+        )
 
     # Build alt sequence
     alt_seq = seq[:pos] + alt + seq[pos + len(ref):]

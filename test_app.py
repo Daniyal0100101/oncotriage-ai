@@ -19,6 +19,7 @@ from utils import (
     parse_variant,
     validate_dna_sequence,
     apply_variant_to_sequence,
+    VariantCoordinateError,
     annotate_variant,
     compute_sequence_log_likelihood,
     compute_likelihood_delta,
@@ -131,10 +132,35 @@ class TestApplyVariant:
         assert len(ref_ctx) <= len(self.SEQ)
 
     def test_cdna_variant(self):
-        parsed = parse_variant("c.5C>T")
+        parsed = parse_variant("c.5A>T")
         ref_ctx, alt_ctx = apply_variant_to_sequence(self.SEQ, parsed, 20)
         assert isinstance(ref_ctx, str)
         assert isinstance(alt_ctx, str)
+
+    def test_alt_base_lands_on_the_requested_position(self):
+        parsed = {"type": "positional", "position": 5, "ref": "A", "alt": "T"}
+        ref_ctx, alt_ctx = apply_variant_to_sequence(self.SEQ, parsed, 512)
+        diffs = [i for i, (a, b) in enumerate(zip(ref_ctx, alt_ctx)) if a != b]
+        assert diffs == [4], f"expected a single change at 0-based index 4, got {diffs}"
+        assert ref_ctx[4] == "A" and alt_ctx[4] == "T"
+
+    def test_position_past_end_of_sequence_is_rejected(self):
+        # c.185G>A against a 24 bp sequence used to clamp to the LAST base and
+        # score a different variant silently.
+        parsed = parse_variant("c.185G>A")
+        with pytest.raises(VariantCoordinateError):
+            apply_variant_to_sequence(self.SEQ, parsed, 512)
+
+    def test_ref_allele_mismatch_is_rejected(self):
+        parsed = {"type": "positional", "position": 5, "ref": "C", "alt": "T"}
+        with pytest.raises(VariantCoordinateError):
+            apply_variant_to_sequence(self.SEQ, parsed, 512)
+
+    def test_unresolvable_offset_position_is_rejected(self):
+        # 5'UTR coordinates such as c.-21G>T used to fall back to position 1.
+        parsed = parse_variant("c.-21G>T")
+        with pytest.raises(VariantCoordinateError):
+            apply_variant_to_sequence(self.SEQ, parsed, 512)
 
 
 # ── Annotation ─────────────────────────────────────────────────────────────────

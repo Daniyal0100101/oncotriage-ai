@@ -21,6 +21,7 @@ from utils import (
     validate_dna_sequence,
     apply_variant_to_sequence,
     annotate_variant,
+    VariantCoordinateError,
     make_impact_bar_chart,
     make_genome_browser_snippet,
     make_risk_gauge,
@@ -389,6 +390,9 @@ with tab_single:
                 st.session_state.results.append(result_record)
                 st.session_state.last_score = result_record
 
+            except VariantCoordinateError as e:
+                st.error(f"Variant could not be placed on this sequence: {e}")
+                st.stop()
             except (InferenceUnavailableError, RuntimeError) as e:
                 st.error(str(e))
                 st.stop()
@@ -437,12 +441,10 @@ with tab_single:
                 pos_int = int(str(r["position"]).replace("c.", "").split("+")[0].split("-")[0])
             except (ValueError, AttributeError):
                 pos_int = 100
-            parsed_v = parse_variant(r["variant"]) or {}
-            display_seq = apply_variant_to_sequence(
-                sequence if sequence else get_demo_sequence(gene_choice),
-                parsed_v if parsed_v else {"position": pos_int, "ref": r["ref_allele"], "alt": r["alt_allele"], "type": "positional"},
-                512,
-            )[0]
+            # Pass the full sequence: make_genome_browser_snippet windows around
+            # pos_int itself, so handing it a pre-cut window would put the
+            # "variant site" marker on the wrong base.
+            display_seq = sequence if sequence else get_demo_sequence(gene_choice)
             st.plotly_chart(
                 make_genome_browser_snippet(
                     display_seq, pos_int,
@@ -491,7 +493,9 @@ with tab_batch:
             get_demo_sequence("BRCA1")[:80],
             get_demo_sequence("BRCA2")[:80],
         ],
-        "variant": ["c.185G>A", "c.5946G>T"],
+        # Positions are 1-based against the sequence in the same row, so the
+        # template scores the base it names instead of being clamped elsewhere.
+        "variant": ["40 G>A", "40 G>T"],
     })
     st.download_button(
         "⬇ Download CSV Template",
