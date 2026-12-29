@@ -512,6 +512,8 @@ with tab_batch:
         required_cols = {"sequence", "variant"}
         if not required_cols.issubset(batch_df.columns):
             st.error(f"CSV must contain columns: {required_cols}. Found: {set(batch_df.columns)}")
+        elif batch_df.empty:
+            st.error("CSV has no variant rows — add at least one row below the header.")
         elif len(batch_df) > MAX_BATCH_ROWS:
             # Each row costs two Evo 2 calls with a 120 s timeout apiece; the
             # 50 MB upload limit alone allows hundreds of thousands of rows.
