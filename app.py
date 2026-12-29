@@ -656,6 +656,11 @@ with tab_generate:
                 generated_seq = gen_result.get("sequence", "")
                 elapsed_gen = gen_result.get("elapsed_ms", 0)
 
+                if not st.session_state.api_key:
+                    st.warning(
+                        "🔬 **DEMO output — not Evo 2.** With no API key the sequence "
+                        "below is uniformly random A/C/G/T, not a model generation."
+                    )
                 st.success(f"✅ Generated {len(generated_seq)} nucleotides in {elapsed_gen} ms")
                 st.code(generated_seq, language="")
 
@@ -663,7 +668,10 @@ with tab_generate:
                 st.markdown(f"**Full sequence length:** {len(full_seq)} bp")
                 st.download_button(
                     "⬇ Download generated sequence (FASTA)",
-                    data=f">AI_Generated_{gen_gene}_context\n{full_seq}\n",
+                    data=(
+                        f">{'DEMO_RANDOM' if not st.session_state.api_key else 'AI_Generated'}"
+                        f"_{gen_gene}_context\n{full_seq}\n"
+                    ),
                     file_name="evo2_generated_variant.fasta",
                     mime="text/plain",
                 )
@@ -708,13 +716,14 @@ with tab_data:
                                           fetch_clinvar_summaries,
                                           parse_clinvar_records)
                 rows = []
-                for sig, lbl in [("pathogenic", 1), ("benign", 0)]:
+                for sig in ("pathogenic", "benign"):
                     uids = search_clinvar_brca(g, sig, max_variants,
                                                ncbi_key_opt or None)
                     recs = fetch_clinvar_summaries(uids, ncbi_key_opt or None)
                     df = parse_clinvar_records(recs)
                     df["gene"] = g
-                    df["label"] = lbl
+                    # label comes from each record's own significance, not from
+                    # the search term (see clinvar_data.parse_clinvar_records).
                     all_dfs.append(df)
 
         if all_dfs:
