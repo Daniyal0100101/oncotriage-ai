@@ -276,7 +276,11 @@ def _demo_score_result() -> Dict:
 def _extract_ll_from_generate(gen_result: dict) -> float:
     """
     Extract a log-likelihood proxy from a /generate response dict.
-    Prefers sampled_probs; falls back to logits blob; else returns neutral -2.0.
+    Prefers sampled_probs; falls back to the logits blob.
+
+    Raises InferenceUnavailableError when neither is usable. Returning a
+    neutral constant instead would hand the caller a delta of 0.0 that is
+    indistinguishable from a real measurement and still labelled LIVE.
     """
     import math
     sampled = gen_result.get("sampled_probs")
@@ -290,14 +294,15 @@ def _extract_ll_from_generate(gen_result: dict) -> float:
         arr = _decode_npz(logits_b64)
         if arr is not None:
             seq = gen_result.get("sequence")
-            if not isinstance(seq, str) or not seq:
-                return -2.0
             expected_tokens = int(arr.shape[0]) if getattr(arr, "ndim", 0) >= 1 else 0
-            if expected_tokens <= 0 or len(seq) != expected_tokens:
-                return -2.0
-            return _compute_ll(arr, seq)
+            if (isinstance(seq, str) and seq and expected_tokens > 0
+                    and len(seq) == expected_tokens):
+                return _compute_ll(arr, seq)
 
-    return -2.0
+    raise InferenceUnavailableError(
+        "Evo 2 /generate response carried no usable sampled_probs or logits; "
+        "no log-likelihood could be measured for this sequence."
+    )
 
 
 def _sanitize_response_snippet(text: Optional[str], limit: int = 100) -> str:

@@ -33,6 +33,7 @@ from model import (
     _extract_ll_from_generate,
     _heuristic_risk,
     _sanitize_response_snippet,
+    InferenceUnavailableError,
     BRCAScorer,
     ML_MODEL_PATH,
     build_synthetic_training_data,
@@ -225,7 +226,7 @@ class TestLogLikelihood:
         ll = compute_sequence_log_likelihood(logits, "")
         assert ll == 0.0
 
-    def test_extract_ll_from_generate_invalid_sequence_returns_neutral(self):
+    def test_extract_ll_from_generate_invalid_sequence_raises(self):
         import io
         import base64
 
@@ -234,8 +235,31 @@ class TestLogLikelihood:
         np.savez(buf, output_layer=arr)
         logits_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
-        assert _extract_ll_from_generate({"logits": logits_b64}) == -2.0
-        assert _extract_ll_from_generate({"logits": logits_b64, "sequence": "A"}) == -2.0
+        # A blob we cannot line up with a sequence is a failed measurement, not
+        # a neutral score. Returning -2.0 made delta_ll 0.0 and still read LIVE.
+        with pytest.raises(InferenceUnavailableError):
+            _extract_ll_from_generate({"logits": logits_b64})
+        with pytest.raises(InferenceUnavailableError):
+            _extract_ll_from_generate({"logits": logits_b64, "sequence": "A"})
+
+    def test_extract_ll_from_generate_empty_response_raises(self):
+        with pytest.raises(InferenceUnavailableError):
+            _extract_ll_from_generate({})
+        with pytest.raises(InferenceUnavailableError):
+            _extract_ll_from_generate({"sequence": "ACGT", "sampled_probs": []})
+
+    def test_extract_ll_from_generate_uses_sampled_probs(self):
+        import math
+        ll = _extract_ll_from_generate({"sampled_probs": [0.5, 0.25]})
+        assert ll == pytest.approx((math.log(0.5) + math.log(0.25)) / 2)
+
+    def test_score_via_generate_does_not_fabricate_a_live_delta(self):
+        from model import Evo2Client
+
+        client = Evo2Client("nvapi-test-not-a-real-key")
+        client._post = lambda url, payload: {"status": "ok", "sequence": "A"}
+        with pytest.raises(InferenceUnavailableError):
+            client._score_via_generate("ACGTACGT", "ACGTACGA")
 
     def test_sanitize_response_snippet_redacts_sensitive_values(self):
         text = (
