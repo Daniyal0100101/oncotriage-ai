@@ -40,6 +40,7 @@ from model import (
 )
 from clinvar_data import (
     get_demo_sequence,
+    parse_clinvar_records,
 )
 
 
@@ -406,6 +407,30 @@ class TestSyntheticData:
         assert np.mean(path_deltas) < np.mean(benign_deltas), (
             "Pathogenic variants should have lower mean Δ LL than benign"
         )
+
+
+# ── ClinVar record parsing ────────────────────────────────────────────────────
+
+class TestParseClinVarRecords:
+    RECORDS = [
+        {"uid": "1", "title": "BRCA1:c.1A>G", "gene_sort": "BRCA1",
+         "clinical_significance": {"description": "Likely benign"},
+         "reviewstatus": "criteria provided"},
+        {"uid": "2", "title": "BRCA1:c.2T>C", "gene_sort": "BRCA1",
+         "clinical_significance": {"description": "Pathogenic"},
+         "reviewstatus": "reviewed by expert panel"},
+        {"uid": "3", "title": "BRCA1:c.3G>A", "gene_sort": "BRCA1",
+         "clinical_significance": {"description": "Uncertain significance"},
+         "reviewstatus": "criteria provided"},
+    ]
+
+    def test_label_follows_the_record_not_the_query(self):
+        df = parse_clinvar_records(self.RECORDS)
+        # VUS dropped; the rest keep their own significance.
+        assert sorted(df["uid"].tolist()) == ["1", "2"]
+        by_uid = dict(zip(df["uid"], df["label"]))
+        assert by_uid["1"] == 0, "'Likely benign' must not be labelled pathogenic"
+        assert by_uid["2"] == 1
 
 
 # ── Demo sequences ────────────────────────────────────────────────────────────

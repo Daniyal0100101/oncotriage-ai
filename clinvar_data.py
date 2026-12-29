@@ -157,7 +157,12 @@ def download_brca_clinvar_dataset(max_per_class: int = 500,
             records = fetch_clinvar_summaries(uids, ncbi_api_key)
             df = parse_clinvar_records(records)
             df["gene"] = gene
-            df["label"] = label
+            # Do NOT overwrite df["label"]: parse_clinvar_records() derives it
+            # from each record's own clinical significance. The search term is
+            # only a filter, and ClinVar returns records whose significance
+            # differs from it (e.g. "Likely benign" under a benign query, or
+            # conflicting submissions), so stamping the query label here
+            # mislabels training data.
             all_frames.append(df)
             time.sleep(_NCBI_DELAY)
 
