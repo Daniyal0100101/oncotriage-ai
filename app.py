@@ -442,7 +442,9 @@ with tab_single:
             # Pass the full sequence: make_genome_browser_snippet windows around
             # pos_int itself, so handing it a pre-cut window would put the
             # "variant site" marker on the wrong base.
-            display_seq = sequence if sequence else get_demo_sequence(gene_choice)
+            # Strip as validate_dna_sequence does, so the highlighted base is
+            # the scored one and not a leading newline from a pasted sequence.
+            display_seq = (sequence if sequence else get_demo_sequence(gene_choice)).strip()
             st.plotly_chart(
                 make_genome_browser_snippet(
                     display_seq, pos_int,
@@ -709,7 +711,7 @@ with tab_data:
     data_col1, data_col2 = st.columns([1, 1])
     with data_col1:
         fetch_gene = st.selectbox("Gene", ["BRCA1", "BRCA2", "Both"], key="fetch_gene")
-        max_variants = st.slider("Max variants per class", 50, 500, 100, 50)
+        max_variants = st.slider("Max variants per search", 50, 500, 100, 50)
         ncbi_key_opt = st.text_input("NCBI API Key (optional, increases rate limit)",
                                       type="password", placeholder="optional")
         fetch_btn = st.button("📥 Fetch ClinVar Variants", use_container_width=True)

@@ -254,6 +254,19 @@ class TestLogLikelihood:
         ll = _extract_ll_from_generate({"sampled_probs": [0.5, 0.25]})
         assert ll == pytest.approx((math.log(0.5) + math.log(0.25)) / 2)
 
+    def test_extract_ll_from_generate_non_finite_probs_raise(self):
+        import math
+
+        # A non-finite probability is not a measurement either: without this the
+        # mean is NaN, delta_ll is NaN, and the row is still recorded as LIVE.
+        with pytest.raises(InferenceUnavailableError):
+            _extract_ll_from_generate({"sampled_probs": [float("nan")]})
+        with pytest.raises(InferenceUnavailableError):
+            _extract_ll_from_generate({"sampled_probs": [float("inf"), 0.5]})
+
+        ll = _extract_ll_from_generate({"sampled_probs": [0.5, 0.25]})
+        assert ll == pytest.approx((math.log(0.5) + math.log(0.25)) / 2)
+
     def test_model_choice_does_not_leak_between_clients(self):
         import model as _m
         from model import Evo2Client
@@ -444,6 +457,25 @@ class TestParseClinVarRecords:
         by_uid = dict(zip(df["uid"], df["label"]))
         assert by_uid["1"] == 0, "'Likely benign' must not be labelled pathogenic"
         assert by_uid["2"] == 1
+
+    def test_max_per_class_counts_the_resulting_labels(self, monkeypatch):
+        # Both searches can return records of the same resulting label, so the
+        # cap has to be applied to the labels, not once per search.
+        import clinvar_data as _cd
+
+        benign = [
+            {"uid": str(i), "title": f"NM_007294.4(BRCA1):c.{i}A>G",
+             "clinical_significance": {"description": "Benign"}}
+            for i in range(1, 4)
+        ]
+        monkeypatch.setattr(_cd, "search_clinvar_brca",
+                            lambda *a, **k: [r["uid"] for r in benign])
+        monkeypatch.setattr(_cd, "fetch_clinvar_summaries", lambda *a, **k: benign)
+        monkeypatch.setattr(_cd, "_NCBI_DELAY", 0)
+
+        df = _cd.download_brca_clinvar_dataset(max_per_class=1)
+        counts = df.groupby(["gene", "label"]).size()
+        assert counts.max() == 1, f"cap exceeded: {counts.to_dict()}"
 
 
 # ── Demo sequences ────────────────────────────────────────────────────────────

@@ -169,7 +169,13 @@ def download_brca_clinvar_dataset(max_per_class: int = 500,
     if not all_frames:
         return pd.DataFrame()
 
-    return pd.concat(all_frames, ignore_index=True).drop_duplicates(subset=["uid"])
+    combined = pd.concat(all_frames, ignore_index=True).drop_duplicates(subset=["uid"])
+    # Labels come from each record, so a query can return records of the other
+    # class. Cap per gene and per resulting label, which is what max_per_class
+    # means, rather than per search.
+    return (combined.groupby(["gene", "label"], sort=False)
+            .head(max_per_class)
+            .reset_index(drop=True))
 
 
 # ── BRCA Exchange API ─────────────────────────────────────────────────────────

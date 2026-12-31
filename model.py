@@ -292,7 +292,12 @@ def _extract_ll_from_generate(gen_result: dict) -> float:
     if sampled and isinstance(sampled, list):
         log_probs = [math.log(max(float(p), 1e-12)) for p in sampled if p is not None]
         if log_probs:
-            return float(sum(log_probs) / len(log_probs))
+            mean_ll = float(sum(log_probs) / len(log_probs))
+            # A NaN or infinite probability is not a measurement: fall through
+            # so the caller raises InferenceUnavailableError instead of
+            # recording an unusable value as a LIVE score.
+            if math.isfinite(mean_ll):
+                return mean_ll
 
     logits_b64 = gen_result.get("logits")
     if logits_b64:
