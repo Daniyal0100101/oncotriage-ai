@@ -66,8 +66,13 @@ class InferenceUnavailableError(RuntimeError):
 class Evo2Client:
     """Thin HTTP client for NVIDIA NIM Evo 2 endpoints."""
 
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str, model_name: str = EVO2_MODEL):
         self.api_key = api_key
+        # Endpoints are per-client: mutating the module globals to switch model
+        # leaks the choice into every other Streamlit session in the process.
+        self.model_name = model_name or EVO2_MODEL
+        self.forward_endpoint = f"{NIM_BASE_URL}/biology/arc/{self.model_name}/forward"
+        self.generate_endpoint = f"{NIM_BASE_URL}/biology/arc/{self.model_name}/generate"
         self.session = requests.Session()
         self.session.headers.update({
             "Authorization": f"Bearer {api_key}",
@@ -147,7 +152,7 @@ class Evo2Client:
             "sequence": sequence.upper(),
             "output_layers": output_layers,
         }
-        result = self._post(FORWARD_ENDPOINT, payload)
+        result = self._post(self.forward_endpoint, payload)
 
         data_b64 = result.get("data")
         elapsed_ms = result.get("elapsed_ms", 0)
@@ -181,7 +186,7 @@ class Evo2Client:
             "enable_logits": enable_logits,
             "enable_sampled_probs": True,
         }
-        return self._post(GENERATE_ENDPOINT, payload)
+        return self._post(self.generate_endpoint, payload)
 
     def score_variant(self, ref_seq: str, alt_seq: str) -> Dict:
         """
@@ -242,8 +247,8 @@ class Evo2Client:
                 "enable_sampled_probs": True,
             }
 
-        ref_result = self._post(GENERATE_ENDPOINT, _make_payload(ref_seq))
-        alt_result = self._post(GENERATE_ENDPOINT, _make_payload(alt_seq))
+        ref_result = self._post(self.generate_endpoint, _make_payload(ref_seq))
+        alt_result = self._post(self.generate_endpoint, _make_payload(alt_seq))
         elapsed_total = int((time.time() - t0) * 1000)
 
         ll_ref = _extract_ll_from_generate(ref_result)
@@ -276,28 +281,38 @@ def _demo_score_result() -> Dict:
 def _extract_ll_from_generate(gen_result: dict) -> float:
     """
     Extract a log-likelihood proxy from a /generate response dict.
-    Prefers sampled_probs; falls back to logits blob; else returns neutral -2.0.
+    Prefers sampled_probs; falls back to the logits blob.
+
+    Raises InferenceUnavailableError when neither is usable. Returning a
+    neutral constant instead would hand the caller a delta of 0.0 that is
+    indistinguishable from a real measurement and still labelled LIVE.
     """
     import math
     sampled = gen_result.get("sampled_probs")
     if sampled and isinstance(sampled, list):
         log_probs = [math.log(max(float(p), 1e-12)) for p in sampled if p is not None]
         if log_probs:
-            return float(sum(log_probs) / len(log_probs))
+            mean_ll = float(sum(log_probs) / len(log_probs))
+            # A NaN or infinite probability is not a measurement: fall through
+            # so the caller raises InferenceUnavailableError instead of
+            # recording an unusable value as a LIVE score.
+            if math.isfinite(mean_ll):
+                return mean_ll
 
     logits_b64 = gen_result.get("logits")
     if logits_b64:
         arr = _decode_npz(logits_b64)
         if arr is not None:
             seq = gen_result.get("sequence")
-            if not isinstance(seq, str) or not seq:
-                return -2.0
             expected_tokens = int(arr.shape[0]) if getattr(arr, "ndim", 0) >= 1 else 0
-            if expected_tokens <= 0 or len(seq) != expected_tokens:
-                return -2.0
-            return _compute_ll(arr, seq)
+            if (isinstance(seq, str) and seq and expected_tokens > 0
+                    and len(seq) == expected_tokens):
+                return _compute_ll(arr, seq)
 
-    return -2.0
+    raise InferenceUnavailableError(
+        "Evo 2 /generate response carried no usable sampled_probs or logits; "
+        "no log-likelihood could be measured for this sequence."
+    )
 
 
 def _sanitize_response_snippet(text: Optional[str], limit: int = 100) -> str:
@@ -364,14 +379,21 @@ class BRCAScorer:
 
     def __init__(self):
         self.model: Optional[object] = None
+        # Which path produced the most recent score: "random_forest" or
+        # "heuristic". The RF artifact is gitignored, so a fresh clone scores
+        # every variant with the heuristic and results must say so.
+        self.last_scoring_head: str = "none"
+        self.load_error: Optional[str] = None
         self._try_load()
 
     def _try_load(self):
         if os.path.exists(ML_MODEL_PATH):
             try:
                 self.model = joblib.load(ML_MODEL_PATH)
-            except Exception:
+            except Exception as exc:
                 self.model = None
+                self.load_error = f"{type(exc).__name__}: {exc}"
+                _log.warning("Could not load %s — %s", ML_MODEL_PATH, self.load_error)
 
     def get_features(self, delta_ll: float, ll_ref: float, ll_alt: float,
                      ref_seq: str, alt_seq: str, annotation: str = "") -> np.ndarray:
@@ -412,13 +434,18 @@ class BRCAScorer:
             feats = self.get_features(delta_ll, ll_ref, ll_alt, ref_seq, alt_seq, annotation)
             try:
                 prob = self.model.predict_proba(feats)[0, 1]
+                self.last_scoring_head = "random_forest"
                 return float(prob)
-            except Exception:
-                pass
+            except Exception as exc:
+                # Do not swallow this: a feature-shape or class mismatch makes
+                # every score come from the heuristic instead of the RF head.
+                self.load_error = f"{type(exc).__name__}: {exc}"
+                _log.warning("RF head failed, using heuristic — %s", self.load_error)
 
         # ── Heuristic fallback ───────────────────────────────────────────────
         # Δ LL is negative and large → more damaging.
         # Empirically, most pathogenic BRCA variants have Δ < -0.5.
+        self.last_scoring_head = "heuristic"
         return _heuristic_risk(delta_ll, annotation)
 
     def train_on_clinvar(self, training_data: List[Dict], persist: bool = True) -> Dict:

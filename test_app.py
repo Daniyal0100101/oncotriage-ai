@@ -19,6 +19,7 @@ from utils import (
     parse_variant,
     validate_dna_sequence,
     apply_variant_to_sequence,
+    VariantCoordinateError,
     annotate_variant,
     compute_sequence_log_likelihood,
     compute_likelihood_delta,
@@ -32,12 +33,14 @@ from model import (
     _extract_ll_from_generate,
     _heuristic_risk,
     _sanitize_response_snippet,
+    InferenceUnavailableError,
     BRCAScorer,
     ML_MODEL_PATH,
     build_synthetic_training_data,
 )
 from clinvar_data import (
     get_demo_sequence,
+    parse_clinvar_records,
 )
 
 
@@ -131,10 +134,35 @@ class TestApplyVariant:
         assert len(ref_ctx) <= len(self.SEQ)
 
     def test_cdna_variant(self):
-        parsed = parse_variant("c.5C>T")
+        parsed = parse_variant("c.5A>T")
         ref_ctx, alt_ctx = apply_variant_to_sequence(self.SEQ, parsed, 20)
         assert isinstance(ref_ctx, str)
         assert isinstance(alt_ctx, str)
+
+    def test_alt_base_lands_on_the_requested_position(self):
+        parsed = {"type": "positional", "position": 5, "ref": "A", "alt": "T"}
+        ref_ctx, alt_ctx = apply_variant_to_sequence(self.SEQ, parsed, 512)
+        diffs = [i for i, (a, b) in enumerate(zip(ref_ctx, alt_ctx)) if a != b]
+        assert diffs == [4], f"expected a single change at 0-based index 4, got {diffs}"
+        assert ref_ctx[4] == "A" and alt_ctx[4] == "T"
+
+    def test_position_past_end_of_sequence_is_rejected(self):
+        # c.185G>A against a 24 bp sequence used to clamp to the LAST base and
+        # score a different variant silently.
+        parsed = parse_variant("c.185G>A")
+        with pytest.raises(VariantCoordinateError):
+            apply_variant_to_sequence(self.SEQ, parsed, 512)
+
+    def test_ref_allele_mismatch_is_rejected(self):
+        parsed = {"type": "positional", "position": 5, "ref": "C", "alt": "T"}
+        with pytest.raises(VariantCoordinateError):
+            apply_variant_to_sequence(self.SEQ, parsed, 512)
+
+    def test_unresolvable_offset_position_is_rejected(self):
+        # 5'UTR coordinates such as c.-21G>T used to fall back to position 1.
+        parsed = parse_variant("c.-21G>T")
+        with pytest.raises(VariantCoordinateError):
+            apply_variant_to_sequence(self.SEQ, parsed, 512)
 
 
 # ── Annotation ─────────────────────────────────────────────────────────────────
@@ -199,7 +227,7 @@ class TestLogLikelihood:
         ll = compute_sequence_log_likelihood(logits, "")
         assert ll == 0.0
 
-    def test_extract_ll_from_generate_invalid_sequence_returns_neutral(self):
+    def test_extract_ll_from_generate_invalid_sequence_raises(self):
         import io
         import base64
 
@@ -208,8 +236,55 @@ class TestLogLikelihood:
         np.savez(buf, output_layer=arr)
         logits_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
-        assert _extract_ll_from_generate({"logits": logits_b64}) == -2.0
-        assert _extract_ll_from_generate({"logits": logits_b64, "sequence": "A"}) == -2.0
+        # A blob we cannot line up with a sequence is a failed measurement, not
+        # a neutral score. Returning -2.0 made delta_ll 0.0 and still read LIVE.
+        with pytest.raises(InferenceUnavailableError):
+            _extract_ll_from_generate({"logits": logits_b64})
+        with pytest.raises(InferenceUnavailableError):
+            _extract_ll_from_generate({"logits": logits_b64, "sequence": "A"})
+
+    def test_extract_ll_from_generate_empty_response_raises(self):
+        with pytest.raises(InferenceUnavailableError):
+            _extract_ll_from_generate({})
+        with pytest.raises(InferenceUnavailableError):
+            _extract_ll_from_generate({"sequence": "ACGT", "sampled_probs": []})
+
+    def test_extract_ll_from_generate_uses_sampled_probs(self):
+        import math
+        ll = _extract_ll_from_generate({"sampled_probs": [0.5, 0.25]})
+        assert ll == pytest.approx((math.log(0.5) + math.log(0.25)) / 2)
+
+    def test_extract_ll_from_generate_non_finite_probs_raise(self):
+        import math
+
+        # A non-finite probability is not a measurement either: without this the
+        # mean is NaN, delta_ll is NaN, and the row is still recorded as LIVE.
+        with pytest.raises(InferenceUnavailableError):
+            _extract_ll_from_generate({"sampled_probs": [float("nan")]})
+        with pytest.raises(InferenceUnavailableError):
+            _extract_ll_from_generate({"sampled_probs": [float("inf"), 0.5]})
+
+        ll = _extract_ll_from_generate({"sampled_probs": [0.5, 0.25]})
+        assert ll == pytest.approx((math.log(0.5) + math.log(0.25)) / 2)
+
+    def test_model_choice_does_not_leak_between_clients(self):
+        import model as _m
+        from model import Evo2Client
+
+        before = _m.GENERATE_ENDPOINT
+        small = Evo2Client("nvapi-test-not-a-real-key", "evo2-7b")
+        default = Evo2Client("nvapi-test-not-a-real-key")
+        assert "evo2-7b" in small.generate_endpoint
+        assert "evo2-40b" in default.generate_endpoint
+        assert _m.GENERATE_ENDPOINT == before, "module globals must not be mutated"
+
+    def test_score_via_generate_does_not_fabricate_a_live_delta(self):
+        from model import Evo2Client
+
+        client = Evo2Client("nvapi-test-not-a-real-key")
+        client._post = lambda url, payload: {"status": "ok", "sequence": "A"}
+        with pytest.raises(InferenceUnavailableError):
+            client._score_via_generate("ACGTACGT", "ACGTACGA")
 
     def test_sanitize_response_snippet_redacts_sensitive_values(self):
         text = (
@@ -290,6 +365,25 @@ class TestBRCAScorer:
             f"Got {risk_high:.3f} vs {risk_low:.3f}"
         )
 
+    def test_records_which_head_produced_the_score(self):
+        scorer = BRCAScorer()
+        scorer.model = None
+        scorer.predict_risk(-1.0, -2.0, -3.0, "ACGT", "ACGA")
+        assert scorer.last_scoring_head == "heuristic"
+
+    def test_broken_rf_head_is_reported_not_swallowed(self):
+        class BrokenModel:
+            def predict_proba(self, X):
+                raise ValueError("X has 13 features, but model expects 20")
+
+        scorer = BRCAScorer()
+        scorer.model = BrokenModel()
+        risk = scorer.predict_risk(-1.0, -2.0, -3.0, "ACGT", "ACGA")
+        assert risk == pytest.approx(_heuristic_risk(-1.0, ""))
+        # The UI must be able to tell that the RF head did not run.
+        assert scorer.last_scoring_head == "heuristic"
+        assert scorer.load_error and "13 features" in scorer.load_error
+
     def test_feature_vector_shape(self):
         scorer = BRCAScorer()
         feats = scorer.get_features(-1.0, -2.0, -3.0, "ATCG", "TTCG")
@@ -326,6 +420,62 @@ class TestSyntheticData:
         assert np.mean(path_deltas) < np.mean(benign_deltas), (
             "Pathogenic variants should have lower mean Δ LL than benign"
         )
+
+
+# ── ClinVar record parsing ────────────────────────────────────────────────────
+
+class TestParseClinVarRecords:
+    RECORDS = [
+        {"uid": "1", "title": "BRCA1:c.1A>G", "gene_sort": "BRCA1",
+         "clinical_significance": {"description": "Likely benign"},
+         "reviewstatus": "criteria provided"},
+        {"uid": "2", "title": "BRCA1:c.2T>C", "gene_sort": "BRCA1",
+         "clinical_significance": {"description": "Pathogenic"},
+         "reviewstatus": "reviewed by expert panel"},
+        {"uid": "3", "title": "BRCA1:c.3G>A", "gene_sort": "BRCA1",
+         "clinical_significance": {"description": "Uncertain significance"},
+         "reviewstatus": "criteria provided"},
+    ]
+
+    def test_label_follows_the_record_not_the_query(self, monkeypatch):
+        # parse_clinvar_records() always derived the label correctly; the bug
+        # was the caller stamping the query label over it, so drive the caller.
+        import clinvar_data as _cd
+
+        parsed = parse_clinvar_records(self.RECORDS)
+        assert dict(zip(parsed["uid"], parsed["label"])) == {"1": 0, "2": 1}
+
+        monkeypatch.setattr(_cd, "search_clinvar_brca",
+                            lambda *a, **k: ["1", "2", "3"])
+        monkeypatch.setattr(_cd, "fetch_clinvar_summaries",
+                            lambda *a, **k: self.RECORDS)
+        monkeypatch.setattr(_cd, "_NCBI_DELAY", 0)
+
+        df = _cd.download_brca_clinvar_dataset(max_per_class=3)
+        # VUS dropped; the rest keep their own significance.
+        assert sorted(df["uid"].tolist()) == ["1", "2"]
+        by_uid = dict(zip(df["uid"], df["label"]))
+        assert by_uid["1"] == 0, "'Likely benign' must not be labelled pathogenic"
+        assert by_uid["2"] == 1
+
+    def test_max_per_class_counts_the_resulting_labels(self, monkeypatch):
+        # Both searches can return records of the same resulting label, so the
+        # cap has to be applied to the labels, not once per search.
+        import clinvar_data as _cd
+
+        benign = [
+            {"uid": str(i), "title": f"NM_007294.4(BRCA1):c.{i}A>G",
+             "clinical_significance": {"description": "Benign"}}
+            for i in range(1, 4)
+        ]
+        monkeypatch.setattr(_cd, "search_clinvar_brca",
+                            lambda *a, **k: [r["uid"] for r in benign])
+        monkeypatch.setattr(_cd, "fetch_clinvar_summaries", lambda *a, **k: benign)
+        monkeypatch.setattr(_cd, "_NCBI_DELAY", 0)
+
+        df = _cd.download_brca_clinvar_dataset(max_per_class=1)
+        counts = df.groupby(["gene", "label"]).size()
+        assert counts.max() == 1, f"cap exceeded: {counts.to_dict()}"
 
 
 # ── Demo sequences ────────────────────────────────────────────────────────────

@@ -21,6 +21,7 @@ from utils import (
     validate_dna_sequence,
     apply_variant_to_sequence,
     annotate_variant,
+    VariantCoordinateError,
     make_impact_bar_chart,
     make_genome_browser_snippet,
     make_risk_gauge,
@@ -28,6 +29,9 @@ from utils import (
     results_to_csv,
 )
 from clinvar_data import get_demo_sequence, summarize_known_variant_status
+
+# Largest batch CSV accepted. Each row triggers two Evo 2 API calls.
+MAX_BATCH_ROWS = 200
 
 # ── Page configuration ────────────────────────────────────────────────────────
 
@@ -267,7 +271,7 @@ with tab_single:
 
         variant_input = st.text_input(
             "🔀 Variant notation",
-            placeholder="c.5123C>A  or  185 A>G  or  g.41246481C>T",
+            placeholder="c.114G>A  or  92 T>C  or  g.69G>A",
             help="Supports HGVS cDNA (c.NNN X>Y), genomic (g.NNN X>Y), or positional (pos ref>alt).",
         )
 
@@ -309,7 +313,7 @@ with tab_single:
             if parsed is None:
                 st.error(
                     f"Could not parse variant: **{variant_input}**\n\n"
-                    "Use format: `c.5123C>A`, `g.41246481C>T`, or `185 C>A`."
+                    "Use format: `c.114G>A`, `g.69G>A`, or `92 T>C`."
                 )
                 st.stop()
 
@@ -324,14 +328,7 @@ with tab_single:
                     ref_ctx, alt_ctx = apply_variant_to_sequence(
                         sequence, parsed, context_window
                     )
-                    client = Evo2Client(st.session_state.api_key)
-                    # Patch model if user chose 7b
-                    if model_size == "evo2-7b":
-                        import model as _m
-                        _m.EVO2_MODEL = "evo2-7b"
-                        _m.FORWARD_ENDPOINT = f"{_m.NIM_BASE_URL}/biology/arc/evo2-7b/forward"
-                        _m.GENERATE_ENDPOINT = f"{_m.NIM_BASE_URL}/biology/arc/evo2-7b/generate"
-                        client = Evo2Client(st.session_state.api_key)
+                    client = Evo2Client(st.session_state.api_key, model_size)
 
                 is_demo = not bool(st.session_state.api_key)
                 fallback_occurred = False
@@ -383,12 +380,16 @@ with tab_single:
                     "elapsed_ms": score_result["elapsed_ms_total"],
                     "inference_mode": "DEMO" if is_demo else "LIVE",
                     "scoring_path": "demo" if is_demo else "generate-proxy",
+                    "scoring_head": scorer.last_scoring_head,
                     "model": model_size,
                     "fallback_occurred": fallback_occurred,
                 }
                 st.session_state.results.append(result_record)
                 st.session_state.last_score = result_record
 
+            except VariantCoordinateError as e:
+                st.error(f"Variant could not be placed on this sequence: {e}")
+                st.stop()
             except (InferenceUnavailableError, RuntimeError) as e:
                 st.error(str(e))
                 st.stop()
@@ -418,6 +419,7 @@ with tab_single:
             st.caption(
                 f"Inference mode: **{r.get('inference_mode', 'LIVE')}** · "
                 f"Scoring path: {r.get('scoring_path', 'generate-proxy')} · "
+                f"Ranking head: {r.get('scoring_head', 'unknown')} · "
                 f"Model: {r.get('model', 'evo2-40b')}"
             )
 
@@ -437,12 +439,12 @@ with tab_single:
                 pos_int = int(str(r["position"]).replace("c.", "").split("+")[0].split("-")[0])
             except (ValueError, AttributeError):
                 pos_int = 100
-            parsed_v = parse_variant(r["variant"]) or {}
-            display_seq = apply_variant_to_sequence(
-                sequence if sequence else get_demo_sequence(gene_choice),
-                parsed_v if parsed_v else {"position": pos_int, "ref": r["ref_allele"], "alt": r["alt_allele"], "type": "positional"},
-                512,
-            )[0]
+            # Pass the full sequence: make_genome_browser_snippet windows around
+            # pos_int itself, so handing it a pre-cut window would put the
+            # "variant site" marker on the wrong base.
+            # Strip as validate_dna_sequence does, so the highlighted base is
+            # the scored one and not a leading newline from a pasted sequence.
+            display_seq = (sequence if sequence else get_demo_sequence(gene_choice)).strip()
             st.plotly_chart(
                 make_genome_browser_snippet(
                     display_seq, pos_int,
@@ -458,6 +460,7 @@ with tab_single:
             _mode = r.get("inference_mode", "LIVE")
             _path = r.get("scoring_path", "generate-proxy")
             _mdl  = r.get("model", "evo2-40b")
+            _head = r.get("scoring_head", "unknown")
             _live = "No" if _mode == "DEMO" else "Yes"
             _fall = "Yes" if r.get("fallback_occurred", False) else "No"
             st.markdown(
@@ -465,6 +468,7 @@ with tab_single:
                 f"|---|---|\n"
                 f"| Model | `{_mdl}` |\n"
                 f"| Inference path | `{_path}` |\n"
+                f"| Ranking head | `{_head}` |\n"
                 f"| Mode | `{_mode}` |\n"
                 f"| Live inference succeeded | `{_live}` |\n"
                 f"| Demo fallback occurred | `{_fall}` |\n"
@@ -481,7 +485,8 @@ with tab_batch:
     st.markdown("### Batch Variant Scoring")
     st.markdown(
         "Upload a CSV with columns: `sequence`, `variant`, `gene` (optional). "
-        "OncoTriage AI will score each row using Evo 2."
+        f"OncoTriage AI will score each row using Evo 2. Maximum {MAX_BATCH_ROWS} rows "
+        "per upload (two Evo 2 calls per row)."
     )
 
     # Template download
@@ -491,7 +496,9 @@ with tab_batch:
             get_demo_sequence("BRCA1")[:80],
             get_demo_sequence("BRCA2")[:80],
         ],
-        "variant": ["c.185G>A", "c.5946G>T"],
+        # Positions are 1-based against the sequence in the same row, so the
+        # template scores the base it names instead of being clamped elsewhere.
+        "variant": ["40 G>A", "40 G>T"],
     })
     st.download_button(
         "⬇ Download CSV Template",
@@ -507,9 +514,19 @@ with tab_batch:
         required_cols = {"sequence", "variant"}
         if not required_cols.issubset(batch_df.columns):
             st.error(f"CSV must contain columns: {required_cols}. Found: {set(batch_df.columns)}")
+        elif batch_df.empty:
+            st.error("CSV has no variant rows — add at least one row below the header.")
+        elif len(batch_df) > MAX_BATCH_ROWS:
+            # Each row costs two Evo 2 calls with a 120 s timeout apiece; the
+            # 50 MB upload limit alone allows hundreds of thousands of rows.
+            st.error(
+                f"CSV has {len(batch_df)} rows; the limit is {MAX_BATCH_ROWS}. "
+                "Each row makes two Evo 2 API calls — split the file and run it "
+                "in parts."
+            )
         else:
             if st.button("🚀 Run Batch Scoring", use_container_width=True):
-                client = Evo2Client(st.session_state.api_key)
+                client = Evo2Client(st.session_state.api_key, model_size)
                 scorer = st.session_state.scorer or BRCAScorer()
                 progress = st.progress(0)
                 status_txt = st.empty()
@@ -525,7 +542,13 @@ with tab_batch:
                         ref_ctx, alt_ctx = apply_variant_to_sequence(
                             str(row["sequence"]), parsed, context_window
                         )
-                        sr = client.score_variant(ref_ctx, alt_ctx)
+                        row_fallback = False
+                        try:
+                            sr = client.score_variant(ref_ctx, alt_ctx)
+                        except InferenceUnavailableError:
+                            sr = _demo_score_result()
+                            row_fallback = True
+                        row_demo = bool(sr.get("demo_mode", False))
                         ann = annotate_variant(parsed)
                         risk = scorer.predict_risk(
                             sr["delta_ll"], sr["ll_ref"], sr["ll_alt"],
@@ -539,6 +562,11 @@ with tab_batch:
                             "classification": risk_label(risk),
                             "annotation": ann,
                             "elapsed_ms": sr["elapsed_ms_total"],
+                            "inference_mode": "DEMO" if row_demo else "LIVE",
+                            "scoring_path": "demo" if row_demo else "generate-proxy",
+                            "scoring_head": scorer.last_scoring_head,
+                            "model": model_size,
+                            "fallback_occurred": row_fallback,
                             "error": "",
                         })
                     except Exception as e:
@@ -547,7 +575,12 @@ with tab_batch:
                             "gene": row.get("gene", ""),
                             "delta_ll": None, "risk_score": None,
                             "classification": "ERROR",
-                            "annotation": str(e), "elapsed_ms": None,
+                            "annotation": "", "elapsed_ms": None,
+                            "inference_mode": "ERROR",
+                            "scoring_path": "none",
+                            "scoring_head": "none",
+                            "model": model_size,
+                            "fallback_occurred": False,
                             "error": str(e),
                         })
 
@@ -556,6 +589,12 @@ with tab_batch:
 
                 status_txt.success(f"✅ Scored {n} variants!")
                 results_df = pd.DataFrame(batch_results)
+                if (results_df["inference_mode"] == "DEMO").any():
+                    st.warning(
+                        "🔬 Some or all rows are **demo-mode estimates** — values "
+                        "generated from a calibrated random distribution, **not** live "
+                        "Evo 2 predictions. See the `inference_mode` column."
+                    )
                 st.dataframe(results_df, use_container_width=True)
                 st.download_button(
                     "⬇ Download Batch Results CSV",
@@ -625,7 +664,7 @@ with tab_generate:
                 st.stop()
             try:
                 with st.spinner("Generating DNA sequence with Evo 2…"):
-                    client = Evo2Client(st.session_state.api_key)
+                    client = Evo2Client(st.session_state.api_key, model_size)
                     gen_result = client.generate(
                         gen_sequence, gen_tokens, gen_temp, gen_topk,
                         enable_logits=False,
@@ -633,6 +672,11 @@ with tab_generate:
                 generated_seq = gen_result.get("sequence", "")
                 elapsed_gen = gen_result.get("elapsed_ms", 0)
 
+                if not st.session_state.api_key:
+                    st.warning(
+                        "🔬 **DEMO output — not Evo 2.** With no API key the sequence "
+                        "below is uniformly random A/C/G/T, not a model generation."
+                    )
                 st.success(f"✅ Generated {len(generated_seq)} nucleotides in {elapsed_gen} ms")
                 st.code(generated_seq, language="")
 
@@ -640,7 +684,10 @@ with tab_generate:
                 st.markdown(f"**Full sequence length:** {len(full_seq)} bp")
                 st.download_button(
                     "⬇ Download generated sequence (FASTA)",
-                    data=f">AI_Generated_{gen_gene}_context\n{full_seq}\n",
+                    data=(
+                        f">{'DEMO_RANDOM' if not st.session_state.api_key else 'AI_Generated'}"
+                        f"_{gen_gene}_context\n{full_seq}\n"
+                    ),
                     file_name="evo2_generated_variant.fasta",
                     mime="text/plain",
                 )
@@ -664,7 +711,7 @@ with tab_data:
     data_col1, data_col2 = st.columns([1, 1])
     with data_col1:
         fetch_gene = st.selectbox("Gene", ["BRCA1", "BRCA2", "Both"], key="fetch_gene")
-        max_variants = st.slider("Max variants per class", 50, 500, 100, 50)
+        max_variants = st.slider("Max variants per search", 50, 500, 100, 50)
         ncbi_key_opt = st.text_input("NCBI API Key (optional, increases rate limit)",
                                       type="password", placeholder="optional")
         fetch_btn = st.button("📥 Fetch ClinVar Variants", use_container_width=True)
@@ -685,13 +732,14 @@ with tab_data:
                                           fetch_clinvar_summaries,
                                           parse_clinvar_records)
                 rows = []
-                for sig, lbl in [("pathogenic", 1), ("benign", 0)]:
+                for sig in ("pathogenic", "benign"):
                     uids = search_clinvar_brca(g, sig, max_variants,
                                                ncbi_key_opt or None)
                     recs = fetch_clinvar_summaries(uids, ncbi_key_opt or None)
                     df = parse_clinvar_records(recs)
                     df["gene"] = g
-                    df["label"] = lbl
+                    # label comes from each record's own significance, not from
+                    # the search term (see clinvar_data.parse_clinvar_records).
                     all_dfs.append(df)
 
         if all_dfs:
